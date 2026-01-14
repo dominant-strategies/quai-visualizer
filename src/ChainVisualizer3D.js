@@ -279,25 +279,30 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
     // Update block label mesh positions (mainnet only)
     if (modeRef.current === 'mainnet' && blockLabelsRef.current.size > 0) {
       for (const labelData of blockLabelsRef.current.values()) {
+        // Update X position for scrolling
         labelData.mesh.position.x = labelData.blockOriginalPosition.x - scrollOffset;
+        // Update Z position to stay on front face of block as it grows
+        // Front face is at blockOriginalPosition.z + currentSize/2, then add small offset
+        labelData.mesh.position.z = labelData.blockOriginalPosition.z + labelData.currentSize / 2 + 0.5;
       }
     }
   }, []);
 
-  // Helper function to create a text label mesh for blocks (mainnet mode only)
-  // Returns a plane mesh positioned on the front face of the block (facing +Z, toward camera)
-  // Camera is at (1000, 600, 1500) looking at origin, so +Z face is visible
-  const createBlockLabel = useCallback((item, position, size) => {
-    // Only create labels in mainnet mode for actual blocks (not workshares/uncles)
-    if (modeRef.current !== 'mainnet') return null;
-    if (!['primeBlock', 'regionBlock', 'block'].includes(item.type)) return null;
-    if (item.number === null || item.number === undefined) return null;
+  // Helper function to create a text texture for block labels
+  // Creates a canvas texture that scales with block size for consistent quality
+  const createBlockLabelTexture = useCallback((item, size) => {
+    // Scale canvas resolution based on block size to maintain text quality
+    // Base resolution for size=80, scale up proportionally for larger blocks
+    const baseSize = 80;
+    const scaleFactor = Math.max(1, size / baseSize);
+    const canvasWidth = Math.round(512 * scaleFactor);
+    const canvasHeight = Math.round(256 * scaleFactor);
 
-    // Create canvas for text - larger for better quality
+    // Create canvas for text
     const canvas = document.createElement('canvas');
     const context = canvas.getContext('2d');
-    canvas.width = 512;
-    canvas.height = 256;
+    canvas.width = canvasWidth;
+    canvas.height = canvasHeight;
 
     // Clear canvas with transparent background
     context.clearRect(0, 0, canvas.width, canvas.height);
@@ -309,27 +314,47 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
     // Format block number with commas
     const blockNum = item.number.toLocaleString();
 
-    // Draw text - 2x larger font (56px instead of 28px)
-    context.font = 'bold 56px Arial';
+    // Scale font sizes proportionally with canvas size
+    const baseFontSize = 56 * scaleFactor;
+    const smallFontSize = 44 * scaleFactor;
+
+    // Draw text
+    context.font = `bold ${baseFontSize}px Arial`;
     context.textAlign = 'center';
     context.textBaseline = 'middle';
 
-    // Draw block number
+    // Draw block number with shadow
+    const shadowOffset = 2 * scaleFactor;
     context.fillStyle = 'rgba(0, 0, 0, 0.6)';
-    context.fillText(`#${blockNum}`, canvas.width / 2 + 2, canvas.height / 2 - 30 + 2);
+    context.fillText(`#${blockNum}`, canvas.width / 2 + shadowOffset, canvas.height / 2 - 30 * scaleFactor + shadowOffset);
     context.fillStyle = '#ffffff';
-    context.fillText(`#${blockNum}`, canvas.width / 2, canvas.height / 2 - 30);
+    context.fillText(`#${blockNum}`, canvas.width / 2, canvas.height / 2 - 30 * scaleFactor);
 
-    // Draw chain type
-    context.font = 'bold 44px Arial';
+    // Draw chain type with shadow
+    context.font = `bold ${smallFontSize}px Arial`;
     context.fillStyle = 'rgba(0, 0, 0, 0.6)';
-    context.fillText(chainLabel, canvas.width / 2 + 2, canvas.height / 2 + 35 + 2);
+    context.fillText(chainLabel, canvas.width / 2 + shadowOffset, canvas.height / 2 + 35 * scaleFactor + shadowOffset);
     context.fillStyle = '#ffffff';
-    context.fillText(chainLabel, canvas.width / 2, canvas.height / 2 + 35);
+    context.fillText(chainLabel, canvas.width / 2, canvas.height / 2 + 35 * scaleFactor);
 
     // Create texture
     const texture = new THREE.CanvasTexture(canvas);
     texture.needsUpdate = true;
+
+    return texture;
+  }, []);
+
+  // Helper function to create a text label mesh for blocks (mainnet mode only)
+  // Returns a plane mesh positioned on the front face of the block (facing +Z, toward camera)
+  // Camera is at (1000, 600, 1500) looking at origin, so +Z face is visible
+  const createBlockLabel = useCallback((item, position, size) => {
+    // Only create labels in mainnet mode for actual blocks (not workshares/uncles)
+    if (modeRef.current !== 'mainnet') return null;
+    if (!['primeBlock', 'regionBlock', 'block'].includes(item.type)) return null;
+    if (item.number === null || item.number === undefined) return null;
+
+    // Create texture using the helper function
+    const texture = createBlockLabelTexture(item, size);
 
     // Create plane geometry sized relative to block
     const planeWidth = size * 0.9;
@@ -354,9 +379,11 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
     // Store block data for click handling
     mesh.userData.blockNumber = item.number;
     mesh.userData.isBlockLabel = true;
+    // Store item reference for texture regeneration
+    mesh.userData.item = item;
 
     return mesh;
-  }, []);
+  }, [createBlockLabelTexture]);
 
   // Theme music configuration
   const themeMusic = useMemo(() => ({
@@ -1377,6 +1404,18 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
                 const newPlaneHeight = newSize * 0.45;
                 labelData.mesh.geometry.dispose();
                 labelData.mesh.geometry = new THREE.PlaneGeometry(newPlaneWidth, newPlaneHeight);
+
+                // Regenerate texture at new resolution to maintain text quality
+                const item = labelData.mesh.userData.item;
+                if (item) {
+                  // Dispose old texture
+                  if (labelData.mesh.material.map) {
+                    labelData.mesh.material.map.dispose();
+                  }
+                  // Create new texture at appropriate resolution for the new size
+                  labelData.mesh.material.map = createBlockLabelTexture(item, newSize);
+                  labelData.mesh.material.needsUpdate = true;
+                }
               }
             }
           }
