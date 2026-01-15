@@ -220,6 +220,10 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
     }
   }), [currentTheme, getThemeColors, mode]);
 
+  // PERF: Cache scroll speed in ref to avoid config object lookup in hot animation loop
+  const scrollSpeedRef = useRef(config.scrollSpeed);
+  scrollSpeedRef.current = config.scrollSpeed;
+
   // Helper function to add a block instance to the instanced mesh system
   // GPU OPTIMIZATION: Writes to instance attribute buffers instead of matrices
   // Position and size are uploaded once here, scroll is applied in vertex shader
@@ -900,18 +904,17 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
     document.body.appendChild(stats.dom);
 
     // Animation loop with smooth scrolling and GPU-optimized rendering
-    let frameCount = 0;
-    let lastBlockCount = 0;
     const animate = () => {
       stats.begin();
       requestAnimationFrame(animate);
 
       // Smooth scrolling animation with continuous base scroll
       // JITTER FIX: Always apply base scroll speed, then add catch-up interpolation on top
-      // This prevents the "paused scroll" feeling when catching up to target
+      // PERF: Use cached scrollSpeedRef instead of config object lookup
+      const scrollSpeed = scrollSpeedRef.current;
       
       // Always increment target by scroll speed (continuous forward motion)
-      targetScrollOffsetRef.current += config.scrollSpeed;
+      targetScrollOffsetRef.current += scrollSpeed;
       
       // Calculate how far behind we are
       const targetDiff = targetScrollOffsetRef.current - scrollOffsetRef.current;
@@ -920,10 +923,10 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
         // Behind target: move towards it with smooth interpolation
         // Use a blend of base speed + catch-up speed for smooth motion
         const catchUpSpeed = Math.min(targetDiff * 0.08, targetDiff); // Cap to prevent overshoot
-        scrollOffsetRef.current += config.scrollSpeed + catchUpSpeed;
+        scrollOffsetRef.current += scrollSpeed + catchUpSpeed;
       } else {
         // At target: just use base scroll speed
-        scrollOffsetRef.current += config.scrollSpeed;
+        scrollOffsetRef.current += scrollSpeed;
       }
 
       const scrollOffset = scrollOffsetRef.current;
@@ -963,19 +966,9 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
         console.error('🖥️ Render error:', error);
       }
       
-      // Log every 60 frames (roughly once per second at 60fps)
-      frameCount++;
-      if (frameCount % 60 === 0) {
-        // Count instances across all block types - use for loop
-        let blockCount = 0;
-        for (let i = 0; i < blockTypesArray.length; i++) {
-          blockCount += instanceCountRef.current[blockTypesArray[i]];
-        }
-
-        if (blockCount !== lastBlockCount) {
-          lastBlockCount = blockCount;
-        }
-      }
+      // PERF: Removed unused block counting code - was tracking count but never using it
+      // To re-enable debugging, use: console.log('Blocks:', ...Object.values(instanceCountRef.current))
+      
       stats.end();
     };
     animate();
