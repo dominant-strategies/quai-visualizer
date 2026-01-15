@@ -906,15 +906,24 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
       stats.begin();
       requestAnimationFrame(animate);
 
-      // Smooth scrolling animation - interpolate towards target
+      // Smooth scrolling animation with continuous base scroll
+      // JITTER FIX: Always apply base scroll speed, then add catch-up interpolation on top
+      // This prevents the "paused scroll" feeling when catching up to target
+      
+      // Always increment target by scroll speed (continuous forward motion)
+      targetScrollOffsetRef.current += config.scrollSpeed;
+      
+      // Calculate how far behind we are
       const targetDiff = targetScrollOffsetRef.current - scrollOffsetRef.current;
-      if (Math.abs(targetDiff) > 5) {
-        // Smooth interpolation when target changes significantly
-        scrollOffsetRef.current += targetDiff * 0.05; // Smooth but responsive transition
+      
+      if (targetDiff > 0.1) {
+        // Behind target: move towards it with smooth interpolation
+        // Use a blend of base speed + catch-up speed for smooth motion
+        const catchUpSpeed = Math.min(targetDiff * 0.08, targetDiff); // Cap to prevent overshoot
+        scrollOffsetRef.current += config.scrollSpeed + catchUpSpeed;
       } else {
-        // Normal continuous scrolling when close to target
+        // At target: just use base scroll speed
         scrollOffsetRef.current += config.scrollSpeed;
-        targetScrollOffsetRef.current += config.scrollSpeed;
       }
 
       const scrollOffset = scrollOffsetRef.current;
@@ -1707,24 +1716,28 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
           // Reposition chain when zone blocks are created (like recenter but no camera move)
           if (item.type === 'block') { // zone blocks
             // Get all blocks with original positions from instanced data
-            const allOriginalXPositions = [];
-            Object.keys(instanceDataRef.current).forEach(type => {
-              instanceDataRef.current[type].forEach(data => {
-                allOriginalXPositions.push(data.originalPosition.x);
-              });
-            });
+            let maxOriginalX = -Infinity;
+            for (let t = 0; t < blockTypesArray.length; t++) {
+              const dataMap = instanceDataRef.current[blockTypesArray[t]];
+              const iterator = dataMap.values();
+              let result = iterator.next();
+              while (!result.done) {
+                if (result.value.originalPosition.x > maxOriginalX) {
+                  maxOriginalX = result.value.originalPosition.x;
+                }
+                result = iterator.next();
+              }
+            }
 
-            if (allOriginalXPositions.length > 0) {
-              const maxOriginalX = Math.max(...allOriginalXPositions);
-
-              // Smooth scroll adjustment to keep newest blocks in view
+            if (maxOriginalX > -Infinity) {
+              // Calculate where we want the newest blocks to appear in screen space
               // Position newest blocks around x=0 to x=400 in screen space
-              const targetScrollOffset = maxOriginalX - 200;
-              if (!isNaN(targetScrollOffset)) {
-                // Only update target, let animation loop smooth transition
-                targetScrollOffsetRef.current = targetScrollOffset;
-              } else {
-                console.warn('Invalid targetScrollOffset calculated:', targetScrollOffset, 'maxOriginalX:', maxOriginalX);
+              const desiredTargetOffset = maxOriginalX - 200;
+
+              // JITTER FIX: Only update target if it would move FORWARD
+              // Never allow backward scrolling from data updates - only forward
+              if (!isNaN(desiredTargetOffset) && desiredTargetOffset > targetScrollOffsetRef.current) {
+                targetScrollOffsetRef.current = desiredTargetOffset;
               }
             }
           }
