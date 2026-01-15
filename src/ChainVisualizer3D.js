@@ -14,7 +14,8 @@ import {
 import {
   createBlockShaderMaterial,
   createInstancedBlockGeometry,
-  updateMaterialColor
+  updateMaterialColor,
+  updateTime
 } from './visualizer/BlockShaderMaterial';
 import './ChainVisualizer.css';
 
@@ -157,6 +158,15 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
     workshare: 0,
     uncle: 0
   });
+  // Track free slot indices for reuse when blocks are removed
+  // PERF: Using arrays as stacks (push/pop) for O(1) index allocation
+  const freeSlotsRef = useRef({
+    primeBlock: [],
+    regionBlock: [],
+    block: [],
+    workshare: [],
+    uncle: []
+  });
   const maxInstancesPerType = 2000; // Pre-allocate for performance
   // Static block types array - avoid recreation for performance
   const blockTypesArray = ['primeBlock', 'regionBlock', 'block', 'workshare', 'uncle'];
@@ -166,6 +176,11 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
   const tempScale = useRef(new THREE.Vector3());
   // Track last scroll offset to avoid unnecessary updates
   const lastScrollOffsetRef = useRef(0);
+  // Track animation time for spawn effects - use performance.now()/1000 directly
+  // This avoids issues with relative time that can reset on hot reload
+  const animationTimeRef = useRef(0);
+  // Track if animation loop has started - blocks added before this are "initial" blocks (no animation)
+  const isAnimationStartedRef = useRef(false);
 
   // Block label sprites for mainnet mode
   const blockLabelsRef = useRef(new Map()); // Map<itemId, { sprite, originalPosition }>
@@ -236,17 +251,30 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
       return null; // Mesh not initialized or block already exists
     }
 
-    const instanceIndex = instanceCountRef.current[type];
-    if (instanceIndex >= maxInstancesPerType) {
-      console.warn(`Max instances reached for ${type}`);
-      return null;
+    // PERF: Allocate instance index - reuse freed slots first (O(1))
+    const freeSlots = freeSlotsRef.current[type];
+    let instanceIndex;
+    let isReusingSlot = false;
+    
+    if (freeSlots.length > 0) {
+      // Reuse a freed slot
+      instanceIndex = freeSlots.pop();
+      isReusingSlot = true;
+    } else {
+      // Allocate new slot
+      instanceIndex = instanceCountRef.current[type];
+      if (instanceIndex >= maxInstancesPerType) {
+        console.warn(`Max instances reached for ${type}`);
+        return null;
+      }
+      instanceCountRef.current[type]++;
     }
 
     // GPU OPTIMIZATION: Write directly to instance attribute buffers
-    // These are uploaded once and transformed in the vertex shader
     const geometry = instancedMesh.geometry;
     const posAttr = geometry.getAttribute('instanceOriginalPosition');
     const sizeAttr = geometry.getAttribute('instanceSize');
+    const spawnTimeAttr = geometry.getAttribute('instanceSpawnTime');
 
     if (posAttr && sizeAttr) {
       // Write position to the attribute buffer
@@ -260,11 +288,27 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
       sizeAttr.array[instanceIndex] = size;
       sizeAttr.needsUpdate = true;
 
-      // Update instance count
-      geometry.instanceCount = instanceIndex + 1;
+      // Write spawn time for pop animation
+      // Only animate if animation has started (skip initial load)
+      if (spawnTimeAttr) {
+        if (isAnimationStartedRef.current) {
+          // Animation running - new block gets current time (will animate)
+          spawnTimeAttr.array[instanceIndex] = animationTimeRef.current;
+        } else {
+          // Initial load - no animation
+          spawnTimeAttr.array[instanceIndex] = -1e9;
+        }
+        spawnTimeAttr.needsUpdate = true;
+      }
+
+      // Update instance count to include this slot if it's beyond current max
+      // This ensures GPU processes all slots up to the highest one in use
+      if (!isReusingSlot) {
+        geometry.instanceCount = instanceIndex + 1;
+      }
     }
 
-    // Store instance data for later reference (raycasting, updates, etc.)
+    // Store instance data for later reference (raycasting, updates, cleanup)
     dataMap.set(item.id, {
       index: instanceIndex,
       item: item,
@@ -272,9 +316,35 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
       size: size
     });
 
-    instanceCountRef.current[type]++;
-
     return instanceIndex;
+  }, []);
+
+  // Remove a block instance from the instanced mesh system
+  // PERF: Frees the slot for reuse, hides block by setting size to 0
+  const removeBlockInstance = useCallback((type, itemId) => {
+    const dataMap = instanceDataRef.current[type];
+    const instancedMesh = instancedMeshesRef.current[type];
+    
+    if (!dataMap || !instancedMesh) return;
+    
+    const data = dataMap.get(itemId);
+    if (!data) return;
+    
+    const instanceIndex = data.index;
+    const geometry = instancedMesh.geometry;
+    const sizeAttr = geometry.getAttribute('instanceSize');
+    
+    // Hide the block by setting its size to 0
+    if (sizeAttr) {
+      sizeAttr.array[instanceIndex] = 0;
+      sizeAttr.needsUpdate = true;
+    }
+    
+    // Free the slot for reuse
+    freeSlotsRef.current[type].push(instanceIndex);
+    
+    // Remove from data map
+    dataMap.delete(itemId);
   }, []);
 
   // GPU OPTIMIZATION: Update scroll offset uniform on all block materials
@@ -931,14 +1001,32 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
 
       const scrollOffset = scrollOffsetRef.current;
 
+      // Update animation time - use absolute time (seconds since page load)
+      // This won't reset on hot reload unlike relative time references
+      animationTimeRef.current = performance.now() / 1000;
+      
+      // Mark animation as started after first few frames (allows initial blocks to load without animation)
+      // Delay by 1 second to ensure initial batch is loaded
+      if (!isAnimationStartedRef.current && animationTimeRef.current > 1.0) {
+        isAnimationStartedRef.current = true;
+      }
+
       // Update theme animations
       if (currentThemeRef.current && currentThemeRef.current.updateAnimations) {
         currentThemeRef.current.updateAnimations(scrollOffset);
       }
 
-      // GPU OPTIMIZATION: Update block positions via shader uniform
-      // This is O(1) instead of O(n) - single uniform update per block type
+      // GPU OPTIMIZATION: Update block positions and animation time via shader uniforms
       updateBlockScrollOffsets(scrollOffset);
+      
+      // Update time uniform for spawn animations - single loop for both uniforms
+      const animTime = animationTimeRef.current;
+      for (let i = 0; i < blockTypesArray.length; i++) {
+        const mesh = instancedMeshesRef.current[blockTypesArray[i]];
+        if (mesh && mesh.material && mesh.material.uniforms) {
+          updateTime(mesh.material, animTime);
+        }
+      }
 
       // Update block labels (still CPU, but separate from blocks)
       updateBlockLabels(scrollOffset);
@@ -1291,44 +1379,54 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
       const currentItemIds = new Set(items.map(item => item.id));
 
       // Remove instanced blocks that are no longer in items
-      // For instanced meshes, we need to rebuild if items are removed
-      let needsInstanceRebuild = false;
-      Object.keys(instanceDataRef.current).forEach(type => {
+      // PERF: Incremental cleanup using removeBlockInstance instead of full rebuild
+      for (let t = 0; t < blockTypesArray.length; t++) {
+        const type = blockTypesArray[t];
         const dataMap = instanceDataRef.current[type];
-        dataMap.forEach((data, itemId) => {
-          if (!currentItemIds.has(itemId)) {
-            needsInstanceRebuild = true;
+        if (!dataMap) continue;
+        
+        // Collect stale item IDs (can't modify Map while iterating)
+        const staleIds = [];
+        const iterator = dataMap.keys();
+        let result = iterator.next();
+        while (!result.done) {
+          if (!currentItemIds.has(result.value)) {
+            staleIds.push(result.value);
           }
-        });
-      });
+          result = iterator.next();
+        }
+        
+        // Remove stale blocks - frees slots for reuse
+        for (let i = 0; i < staleIds.length; i++) {
+          removeBlockInstance(type, staleIds[i]);
+        }
+      }
 
-      // If blocks were removed, rebuild all instanced meshes
-      if (needsInstanceRebuild) {
-        // Clear all instance data and rebuild
-        Object.keys(instanceDataRef.current).forEach(type => {
-          instanceDataRef.current[type].clear();
-          instanceCountRef.current[type] = 0;
-          if (instancedMeshesRef.current[type]) {
-            instancedMeshesRef.current[type].count = 0;
-          }
-        });
-
-        // Clean up label meshes that no longer have corresponding blocks
-        blockLabelsRef.current.forEach((labelData, itemId) => {
-          if (!currentItemIds.has(itemId)) {
-            if (sceneRef.current) {
-              sceneRef.current.remove(labelData.mesh);
-            }
-            if (labelData.mesh.geometry) {
-              labelData.mesh.geometry.dispose();
-            }
-            if (labelData.mesh.material.map) {
-              labelData.mesh.material.map.dispose();
-            }
-            labelData.mesh.material.dispose();
-            blockLabelsRef.current.delete(itemId);
-          }
-        });
+      // Clean up label meshes that no longer have corresponding blocks
+      const labelIterator = blockLabelsRef.current.entries();
+      let labelResult = labelIterator.next();
+      const staleLabels = [];
+      while (!labelResult.done) {
+        const [itemId, labelData] = labelResult.value;
+        if (!currentItemIds.has(itemId)) {
+          staleLabels.push({ itemId, labelData });
+        }
+        labelResult = labelIterator.next();
+      }
+      
+      for (let i = 0; i < staleLabels.length; i++) {
+        const { itemId, labelData } = staleLabels[i];
+        if (sceneRef.current) {
+          sceneRef.current.remove(labelData.mesh);
+        }
+        if (labelData.mesh.geometry) {
+          labelData.mesh.geometry.dispose();
+        }
+        if (labelData.mesh.material.map) {
+          labelData.mesh.material.map.dispose();
+        }
+        labelData.mesh.material.dispose();
+        blockLabelsRef.current.delete(itemId);
       }
 
       // Remove arrows whose parent or child blocks no longer exist

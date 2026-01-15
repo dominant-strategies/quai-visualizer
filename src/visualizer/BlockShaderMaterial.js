@@ -3,33 +3,67 @@ import * as THREE from 'three';
 /**
  * Creates a high-performance shader material for instanced blocks.
  * 
- * Key optimization: Instead of updating instanceMatrix every frame on CPU,
- * we store originalPosition and size as instance attributes (uploaded once),
- * and apply scroll offset in the vertex shader using a single uniform.
+ * Key optimizations:
+ * 1. Scroll offset applied on GPU instead of CPU matrix updates
+ * 2. Spawn animation (pop effect) computed on GPU
  * 
- * This reduces per-frame CPU work from O(n) matrix updates to O(1) uniform set.
+ * This reduces per-frame CPU work from O(n) to O(1).
  */
 
-// Vertex shader - transforms positions on GPU
+// Vertex shader - transforms positions on GPU with spawn animation
 const blockVertexShader = /* glsl */`
   // Instance attributes (per-instance data, uploaded once when block is added)
   attribute vec3 instanceOriginalPosition;
   attribute float instanceSize;
+  attribute float instanceSpawnTime;  // When the block was spawned (seconds)
   
   // Uniforms (updated once per frame)
   uniform float uScrollOffset;
+  uniform float uTime;              // Current time for animation
+  uniform float uSpawnDuration;     // How long the spawn animation lasts
   
   // Varyings for fragment shader
   varying vec3 vNormal;
   varying vec3 vViewPosition;
   varying vec3 vWorldPosition;
   
+  // Smooth elastic ease-out for pop effect (settles properly at 1.0)
+  // Uses a dampened oscillation that guarantees convergence
+  float popEase(float t) {
+    // Clamp to ensure we never exceed 1.0
+    t = clamp(t, 0.0, 1.0);
+    
+    // Quick exit for completed animations
+    if (t >= 0.99) return 1.0;
+    if (t <= 0.0) return 0.0;
+    
+    // Elastic with quick damping - overshoots slightly then settles
+    float decay = exp(-5.0 * t);  // Fast decay
+    float oscillation = cos(t * 12.0);  // Oscillation
+    return 1.0 - decay * oscillation * (1.0 - t);
+  }
+  
   void main() {
-    // Scale the vertex by instance size (box is unit size, scale to actual block size)
-    vec3 transformed = position * instanceSize;
+    // Calculate spawn animation progress (0 to 1, then stays at 1)
+    float timeSinceSpawn = uTime - instanceSpawnTime;
+    
+    // SAFEGUARD: If block is already old (spawned more than 2 seconds ago), skip animation entirely
+    // This prevents re-animation of existing blocks when buffers are updated
+    float animatedScale = 1.0;
+    if (timeSinceSpawn < uSpawnDuration) {
+      // Still animating - apply pop easing
+      float spawnProgress = clamp(timeSinceSpawn / uSpawnDuration, 0.0, 1.0);
+      animatedScale = popEase(spawnProgress);
+    }
+    // else: timeSinceSpawn >= duration, keep scale at 1.0
+    
+    // Final size = target size * animation scale
+    float finalSize = instanceSize * animatedScale;
+    
+    // Scale the vertex by animated size
+    vec3 transformed = position * finalSize;
     
     // Apply instance position with scroll offset on X axis
-    // This is the key optimization: scroll computation happens on GPU
     transformed.x += instanceOriginalPosition.x - uScrollOffset;
     transformed.y += instanceOriginalPosition.y;
     transformed.z += instanceOriginalPosition.z;
@@ -96,14 +130,10 @@ const blockFragmentShader = /* glsl */`
 `;
 
 /**
- * Creates a block shader material with GPU-side scroll transforms.
+ * Creates a block shader material with GPU-side scroll transforms and spawn animation.
  * 
  * @param {number} color - Hex color for the block
  * @param {Object} options - Material options
- * @param {number} options.metalness - Metalness value (0-1)
- * @param {number} options.roughness - Roughness value (0-1)
- * @param {number} options.emissive - Emissive color (hex)
- * @param {number} options.emissiveIntensity - Emissive intensity
  * @returns {THREE.ShaderMaterial}
  */
 export function createBlockShaderMaterial(color, options = {}) {
@@ -111,13 +141,18 @@ export function createBlockShaderMaterial(color, options = {}) {
     metalness = 0.2,
     roughness = 0.7,
     emissive = 0x000000,
-    emissiveIntensity = 0.0
+    emissiveIntensity = 0.0,
+    spawnDuration = 0.4  // Duration of spawn animation in seconds
   } = options;
 
   return new THREE.ShaderMaterial({
     uniforms: {
       // Scroll offset - updated once per frame
       uScrollOffset: { value: 0.0 },
+      
+      // Time for animations - updated once per frame
+      uTime: { value: 0.0 },
+      uSpawnDuration: { value: spawnDuration },
       
       // Material properties
       uColor: { value: new THREE.Color(color) },
@@ -136,7 +171,6 @@ export function createBlockShaderMaterial(color, options = {}) {
     vertexShader: blockVertexShader,
     fragmentShader: blockFragmentShader,
     side: THREE.FrontSide,
-    // Ensure proper depth testing
     depthTest: true,
     depthWrite: true
   });
@@ -144,10 +178,6 @@ export function createBlockShaderMaterial(color, options = {}) {
 
 /**
  * Updates the scroll offset uniform on a block shader material.
- * This is the only per-frame update needed - O(1) instead of O(n).
- * 
- * @param {THREE.ShaderMaterial} material 
- * @param {number} scrollOffset 
  */
 export function updateScrollOffset(material, scrollOffset) {
   if (material && material.uniforms && material.uniforms.uScrollOffset) {
@@ -156,11 +186,16 @@ export function updateScrollOffset(material, scrollOffset) {
 }
 
 /**
+ * Updates the time uniform for spawn animations.
+ */
+export function updateTime(material, time) {
+  if (material && material.uniforms && material.uniforms.uTime) {
+    material.uniforms.uTime.value = time;
+  }
+}
+
+/**
  * Updates material color (for theme switching).
- * 
- * @param {THREE.ShaderMaterial} material 
- * @param {number} color - Hex color
- * @param {Object} options - Optional emissive settings
  */
 export function updateMaterialColor(material, color, options = {}) {
   if (!material || !material.uniforms) return;
@@ -183,6 +218,7 @@ export function updateMaterialColor(material, color, options = {}) {
 
 /**
  * Creates an InstancedBufferGeometry with custom attributes for GPU-side transforms.
+ * Includes spawn time attribute for pop animation.
  * 
  * @param {THREE.BufferGeometry} baseGeometry - The base geometry (e.g., BoxGeometry)
  * @param {number} maxInstances - Maximum number of instances to pre-allocate
@@ -191,18 +227,24 @@ export function updateMaterialColor(material, color, options = {}) {
 export function createInstancedBlockGeometry(baseGeometry, maxInstances) {
   const instancedGeometry = new THREE.InstancedBufferGeometry();
   
-  // IMPORTANT: Clone base geometry attributes to avoid sharing buffer references
-  // Each instanced geometry gets its own copy of the vertex data
+  // Clone base geometry attributes
   instancedGeometry.index = baseGeometry.index.clone();
   instancedGeometry.setAttribute('position', baseGeometry.attributes.position.clone());
   instancedGeometry.setAttribute('normal', baseGeometry.attributes.normal.clone());
   
   // Pre-allocate instance attribute buffers
-  // These are written to when blocks are added, not every frame
   const originalPositions = new Float32Array(maxInstances * 3);
   const sizes = new Float32Array(maxInstances);
+  const spawnTimes = new Float32Array(maxInstances);
   
-  // Create instance buffer attributes with dynamic usage (they update when blocks are added/removed)
+  // Initialize spawn times to very far in the past (will show as fully animated)
+  // Using -1e9 ensures these can never accidentally trigger animation
+  // (performance.now()/1000 will never get close to this value)
+  for (let i = 0; i < maxInstances; i++) {
+    spawnTimes[i] = -1e9;
+  }
+  
+  // Create instance buffer attributes
   const positionAttribute = new THREE.InstancedBufferAttribute(originalPositions, 3);
   positionAttribute.setUsage(THREE.DynamicDrawUsage);
   instancedGeometry.setAttribute('instanceOriginalPosition', positionAttribute);
@@ -211,7 +253,11 @@ export function createInstancedBlockGeometry(baseGeometry, maxInstances) {
   sizeAttribute.setUsage(THREE.DynamicDrawUsage);
   instancedGeometry.setAttribute('instanceSize', sizeAttribute);
   
-  // Set initial instance count to 0
+  // NEW: Spawn time attribute for pop animation
+  const spawnTimeAttribute = new THREE.InstancedBufferAttribute(spawnTimes, 1);
+  spawnTimeAttribute.setUsage(THREE.DynamicDrawUsage);
+  instancedGeometry.setAttribute('instanceSpawnTime', spawnTimeAttribute);
+  
   instancedGeometry.instanceCount = 0;
   
   return instancedGeometry;
