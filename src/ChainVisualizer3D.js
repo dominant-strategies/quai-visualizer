@@ -11,6 +11,11 @@ import {
   createPostProcessing,
   ArrowManager
 } from './visualizer';
+import {
+  createBlockShaderMaterial,
+  createInstancedBlockGeometry,
+  updateMaterialColor
+} from './visualizer/BlockShaderMaterial';
 import './ChainVisualizer.css';
 
 const MaxBlocksToFetch = 10;
@@ -153,10 +158,14 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
     uncle: 0
   });
   const maxInstancesPerType = 2000; // Pre-allocate for performance
+  // Static block types array - avoid recreation for performance
+  const blockTypesArray = ['primeBlock', 'regionBlock', 'block', 'workshare', 'uncle'];
   const tempMatrix = useRef(new THREE.Matrix4());
   const tempPosition = useRef(new THREE.Vector3());
   const tempQuaternion = useRef(new THREE.Quaternion());
   const tempScale = useRef(new THREE.Vector3());
+  // Track last scroll offset to avoid unnecessary updates
+  const lastScrollOffsetRef = useRef(0);
 
   // Block label sprites for mainnet mode
   const blockLabelsRef = useRef(new Map()); // Map<itemId, { sprite, originalPosition }>
@@ -212,6 +221,8 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
   }), [currentTheme, getThemeColors, mode]);
 
   // Helper function to add a block instance to the instanced mesh system
+  // GPU OPTIMIZATION: Writes to instance attribute buffers instead of matrices
+  // Position and size are uploaded once here, scroll is applied in vertex shader
   const addBlockInstance = useCallback((item, position, size) => {
     const type = item.type;
     const instancedMesh = instancedMeshesRef.current[type];
@@ -227,16 +238,29 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
       return null;
     }
 
-    // Set transform matrix for this instance
-    tempPosition.current.set(position.x, position.y, position.z);
-    tempQuaternion.current.identity();
-    tempScale.current.set(size, size, size);
-    tempMatrix.current.compose(tempPosition.current, tempQuaternion.current, tempScale.current);
+    // GPU OPTIMIZATION: Write directly to instance attribute buffers
+    // These are uploaded once and transformed in the vertex shader
+    const geometry = instancedMesh.geometry;
+    const posAttr = geometry.getAttribute('instanceOriginalPosition');
+    const sizeAttr = geometry.getAttribute('instanceSize');
 
-    instancedMesh.setMatrixAt(instanceIndex, tempMatrix.current);
-    instancedMesh.instanceMatrix.needsUpdate = true;
+    if (posAttr && sizeAttr) {
+      // Write position to the attribute buffer
+      const posOffset = instanceIndex * 3;
+      posAttr.array[posOffset] = position.x;
+      posAttr.array[posOffset + 1] = position.y;
+      posAttr.array[posOffset + 2] = position.z;
+      posAttr.needsUpdate = true;
 
-    // Store instance data for later reference
+      // Write size to the attribute buffer
+      sizeAttr.array[instanceIndex] = size;
+      sizeAttr.needsUpdate = true;
+
+      // Update instance count
+      geometry.instanceCount = instanceIndex + 1;
+    }
+
+    // Store instance data for later reference (raycasting, updates, etc.)
     dataMap.set(item.id, {
       index: instanceIndex,
       item: item,
@@ -245,46 +269,43 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
     });
 
     instanceCountRef.current[type]++;
-    instancedMesh.count = instanceCountRef.current[type];
 
     return instanceIndex;
   }, []);
 
-  // Helper function to update all instance positions based on scroll offset
-  const updateInstancePositions = useCallback(() => {
-    const scrollOffset = scrollOffsetRef.current;
+  // GPU OPTIMIZATION: Update scroll offset uniform on all block materials
+  // This replaces the expensive per-instance matrix updates with a single uniform set per type
+  // Blocks are transformed in the vertex shader using: finalX = originalX - uScrollOffset
+  const updateBlockScrollOffsets = useCallback((scrollOffset) => {
+    // Early exit if scroll hasn't changed significantly
+    const scrollDelta = scrollOffset - lastScrollOffsetRef.current;
+    if (Math.abs(scrollDelta) < 0.001) return;
+    lastScrollOffsetRef.current = scrollOffset;
 
-    const types = Object.keys(instancedMeshesRef.current);
-    for (let i = 0; i < types.length; i++) {
-      const type = types[i];
-      const instancedMesh = instancedMeshesRef.current[type];
-      const dataMap = instanceDataRef.current[type];
-
-      if (!instancedMesh || dataMap.size === 0) continue;
-
-      const matrixArray = instancedMesh.instanceMatrix.array;
-
-      for (const data of dataMap.values()) {
-        const newX = data.originalPosition.x - scrollOffset;
-
-        // Position is in column 3: X=[12], Y=[13], Z=[14]
-        // Since only X changes during scroll, we only update element [12]
-        const matrixOffset = data.index * 16;
-        matrixArray[matrixOffset + 12] = newX;
+    // Update shader uniform on each block type's material - O(5) instead of O(n)
+    for (let i = 0; i < blockTypesArray.length; i++) {
+      const mesh = instancedMeshesRef.current[blockTypesArray[i]];
+      if (mesh && mesh.material && mesh.material.uniforms) {
+        mesh.material.uniforms.uScrollOffset.value = scrollOffset;
       }
-
-      instancedMesh.instanceMatrix.needsUpdate = true;
     }
+  }, []);
 
-    // Update block label mesh positions (mainnet only)
-    if (modeRef.current === 'mainnet' && blockLabelsRef.current.size > 0) {
-      for (const labelData of blockLabelsRef.current.values()) {
-        // Update X position for scrolling
-        labelData.mesh.position.x = labelData.blockOriginalPosition.x - scrollOffset;
-        // Update Z position to stay on front face of block as it grows
-        // Front face is at blockOriginalPosition.z + currentSize/2, then add small offset
-        labelData.mesh.position.z = labelData.blockOriginalPosition.z + labelData.currentSize / 2 + 0.5;
-      }
+  // Update block label positions (mainnet only) - these still need CPU updates
+  // Labels are separate meshes, not instanced, so they can't use the shader optimization
+  const updateBlockLabels = useCallback((scrollOffset) => {
+    if (modeRef.current !== 'mainnet' || blockLabelsRef.current.size === 0) return;
+
+    // Use iterator for Map - avoids array creation from .values()
+    const iterator = blockLabelsRef.current.values();
+    let result = iterator.next();
+    while (!result.done) {
+      const labelData = result.value;
+      // Update X position for scrolling
+      labelData.mesh.position.x = labelData.blockOriginalPosition.x - scrollOffset;
+      // Update Z position to stay on front face of block as it grows
+      labelData.mesh.position.z = labelData.blockOriginalPosition.z + labelData.currentSize / 2 + 0.5;
+      result = iterator.next();
     }
   }, []);
 
@@ -552,20 +573,22 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
 
     // Update instanced mesh materials for the new theme
     const newColors = getThemeColors(themeName);
-    const blockTypes = ['primeBlock', 'regionBlock', 'block', 'workshare', 'uncle'];
 
-    blockTypes.forEach(type => {
+    // Use for loop instead of forEach for performance
+    for (let i = 0; i < blockTypesArray.length; i++) {
+      const type = blockTypesArray[i];
       const instancedMesh = instancedMeshesRef.current[type];
-      if (!instancedMesh || !instancedMesh.material) return;
+      if (!instancedMesh || !instancedMesh.material) continue;
 
       const newColor = newColors[type] || newColors.block;
-      instancedMesh.material.color.setHex(newColor);
 
       if (themeName === 'tron') {
-        instancedMesh.material.emissive.setHex(newColor);
-        instancedMesh.material.emissiveIntensity = 0.3;
-        instancedMesh.material.roughness = 0.2;
-        instancedMesh.material.metalness = 0.8;
+        updateMaterialColor(instancedMesh.material, newColor, {
+          emissive: newColor,
+          emissiveIntensity: 0.3,
+          roughness: 0.2,
+          metalness: 0.8
+        });
       } else if (themeName === 'quai') {
         // Mars red/orange theme with emissive glow
         const emissiveColors = {
@@ -575,20 +598,22 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
           workshare: 0xff8844,     // Warm orange glow
           uncle: 0x993300          // Dark rusty glow
         };
-        instancedMesh.material.emissive = new THREE.Color(emissiveColors[type] || 0xcc3300);
-        instancedMesh.material.emissiveIntensity = 0.4;
-        instancedMesh.material.roughness = 0.3;
-        instancedMesh.material.metalness = 0.2;
+        updateMaterialColor(instancedMesh.material, newColor, {
+          emissive: emissiveColors[type] || 0xcc3300,
+          emissiveIntensity: 0.4,
+          roughness: 0.3,
+          metalness: 0.2
+        });
       } else {
         // Reset to normal/space material properties
-        instancedMesh.material.emissive = new THREE.Color(0x000000);
-        instancedMesh.material.emissiveIntensity = 0;
-        instancedMesh.material.roughness = 0.7;
-        instancedMesh.material.metalness = 0.2;
+        updateMaterialColor(instancedMesh.material, newColor, {
+          emissive: 0x000000,
+          emissiveIntensity: 0.0,
+          roughness: 0.7,
+          metalness: 0.2
+        });
       }
-
-      instancedMesh.material.needsUpdate = true;
-    });
+    }
 
     console.log('switchTheme:', currentTheme, '->', themeName);
     setCurrentTheme(themeName);
@@ -808,16 +833,16 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
     directionalLight.shadow.mapSize.height = 512;
     scene.add(directionalLight);
 
-    // Initialize instanced meshes for each block type
+    // Initialize instanced meshes for each block type with GPU-optimized geometry and shaders
     const initInstancedMeshes = () => {
-      const baseSize = 80; // Base size for geometry
-      const geometry = new THREE.BoxGeometry(1, 1, 1); // Unit size, will scale per instance
-
-      const blockTypes = ['primeBlock', 'regionBlock', 'block', 'workshare', 'uncle'];
+      const baseGeometry = new THREE.BoxGeometry(1, 1, 1); // Unit size, scaled in vertex shader
       const colors = getThemeColors(currentTheme);
 
-      blockTypes.forEach(type => {
-        // Create material for this block type
+      // Use for loop instead of forEach for performance
+      for (let i = 0; i < blockTypesArray.length; i++) {
+        const type = blockTypesArray[i];
+        
+        // Get color for this block type
         let color;
         switch (type) {
           case 'primeBlock': color = colors.primeBlock; break;
@@ -828,20 +853,21 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
           default: color = colors.block;
         }
 
-        const material = new THREE.MeshStandardMaterial({
-          color: color,
+        // GPU OPTIMIZATION: Create InstancedBufferGeometry with custom attributes
+        // Position and size are stored as instance attributes, transformed in vertex shader
+        const instancedGeometry = createInstancedBlockGeometry(baseGeometry, maxInstancesPerType);
+
+        // GPU OPTIMIZATION: Create custom shader material
+        // Scroll offset is a uniform, updated once per frame instead of per-instance
+        const material = createBlockShaderMaterial(color, {
           metalness: 0.2,
-          roughness: 0.3,
-          transparent: false,
-          toneMapped: false
+          roughness: 0.7,
+          emissive: 0x000000,
+          emissiveIntensity: 0.0
         });
 
-        // Create instanced mesh
-        const instancedMesh = new THREE.InstancedMesh(geometry, material, maxInstancesPerType);
-        instancedMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-        instancedMesh.castShadow = true;
-        instancedMesh.receiveShadow = true;
-        instancedMesh.count = 0; // Start with 0 visible instances
+        // Create mesh with instanced geometry and shader material
+        const instancedMesh = new THREE.Mesh(instancedGeometry, material);
         instancedMesh.frustumCulled = false;
         instancedMesh.userData.blockType = type;
 
@@ -850,9 +876,12 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
         instanceCountRef.current[type] = 0;
 
         scene.add(instancedMesh);
-      });
+      }
 
-      console.log('✅ Instanced meshes initialized for all block types');
+      // Dispose base geometry as it's been copied to instanced geometries
+      baseGeometry.dispose();
+
+      console.log('✅ GPU-optimized instanced meshes initialized for all block types');
     };
 
     initInstancedMeshes();
@@ -870,7 +899,7 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
     stats.dom.style.zIndex = '9999';
     document.body.appendChild(stats.dom);
 
-    // Animation loop with smooth scrolling and performance optimization
+    // Animation loop with smooth scrolling and GPU-optimized rendering
     let frameCount = 0;
     let lastBlockCount = 0;
     const animate = () => {
@@ -888,16 +917,21 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
         targetScrollOffsetRef.current += config.scrollSpeed;
       }
 
+      const scrollOffset = scrollOffsetRef.current;
+
       // Update theme animations
       if (currentThemeRef.current && currentThemeRef.current.updateAnimations) {
-        currentThemeRef.current.updateAnimations(scrollOffsetRef.current);
+        currentThemeRef.current.updateAnimations(scrollOffset);
       }
 
-      // Update instanced mesh positions (performant system)
-      updateInstancePositions();
+      // GPU OPTIMIZATION: Update block positions via shader uniform
+      // This is O(1) instead of O(n) - single uniform update per block type
+      updateBlockScrollOffsets(scrollOffset);
+
+      // Update block labels (still CPU, but separate from blocks)
+      updateBlockLabels(scrollOffset);
 
       // Update arrows using ArrowManager
-      const scrollOffset = scrollOffsetRef.current;
       if (arrowManagerRef.current) {
         arrowManagerRef.current.updatePositions(scrollOffset);
       }
@@ -923,11 +957,11 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
       // Log every 60 frames (roughly once per second at 60fps)
       frameCount++;
       if (frameCount % 60 === 0) {
-        // Count instances across all block types
+        // Count instances across all block types - use for loop
         let blockCount = 0;
-        Object.keys(instanceCountRef.current).forEach(type => {
-          blockCount += instanceCountRef.current[type];
-        });
+        for (let i = 0; i < blockTypesArray.length; i++) {
+          blockCount += instanceCountRef.current[blockTypesArray[i]];
+        }
 
         if (blockCount !== lastBlockCount) {
           lastBlockCount = blockCount;
@@ -1353,15 +1387,25 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
       });
 
       // Update existing block sizes in instanced meshes based on current workshare counts
-      Object.keys(instanceDataRef.current).forEach(type => {
-        if (!['block', 'primeBlock', 'regionBlock'].includes(type)) return;
-
+      // GPU OPTIMIZATION: Update instanceSize attribute instead of matrix
+      const updateableTypes = ['block', 'primeBlock', 'regionBlock'];
+      for (let t = 0; t < updateableTypes.length; t++) {
+        const type = updateableTypes[t];
         const dataMap = instanceDataRef.current[type];
         const instancedMesh = instancedMeshesRef.current[type];
-        if (!instancedMesh) return;
+        if (!instancedMesh) continue;
+
+        const geometry = instancedMesh.geometry;
+        const sizeAttr = geometry.getAttribute('instanceSize');
+        if (!sizeAttr) continue;
 
         let needsUpdate = false;
-        dataMap.forEach((data, itemId) => {
+
+        // Use iterator for Map to avoid array creation
+        const iterator = dataMap.entries();
+        let result = iterator.next();
+        while (!result.done) {
+          const [itemId, data] = result.value;
           const item = data.item;
           const currentWorkshareCount = workshareCounts.get(item.fullHash) || 0;
 
@@ -1379,17 +1423,9 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
           }
 
           if (Math.abs(newSize - data.size) > 0.1) {
-            // Update instance scale in the matrix
+            // GPU OPTIMIZATION: Update instance size attribute instead of matrix
             data.size = newSize;
-            tempPosition.current.set(
-              data.originalPosition.x - scrollOffsetRef.current,
-              data.originalPosition.y,
-              data.originalPosition.z
-            );
-            tempQuaternion.current.identity();
-            tempScale.current.set(newSize, newSize, newSize);
-            tempMatrix.current.compose(tempPosition.current, tempQuaternion.current, tempScale.current);
-            instancedMesh.setMatrixAt(data.index, tempMatrix.current);
+            sizeAttr.array[data.index] = newSize;
             needsUpdate = true;
 
             // Update label size and geometry if it exists (mainnet only)
@@ -1406,25 +1442,27 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
                 labelData.mesh.geometry = new THREE.PlaneGeometry(newPlaneWidth, newPlaneHeight);
 
                 // Regenerate texture at new resolution to maintain text quality
-                const item = labelData.mesh.userData.item;
-                if (item) {
+                const labelItem = labelData.mesh.userData.item;
+                if (labelItem) {
                   // Dispose old texture
                   if (labelData.mesh.material.map) {
                     labelData.mesh.material.map.dispose();
                   }
                   // Create new texture at appropriate resolution for the new size
-                  labelData.mesh.material.map = createBlockLabelTexture(item, newSize);
+                  labelData.mesh.material.map = createBlockLabelTexture(labelItem, newSize);
                   labelData.mesh.material.needsUpdate = true;
                 }
               }
             }
           }
-        });
+
+          result = iterator.next();
+        }
 
         if (needsUpdate) {
-          instancedMesh.instanceMatrix.needsUpdate = true;
+          sizeAttr.needsUpdate = true;
         }
-      });
+      }
 
       let blocksAdded = 0;
       let blocksSkipped = 0;
