@@ -47,7 +47,7 @@ const arrowFragmentShader = /* glsl */`
  * GPU-Optimized ArrowManager
  */
 export class ArrowManager {
-  constructor(scene, maxArrows = 2000) {
+  constructor(scene, maxArrows = 100000) {
     this.scene = scene;
     this.maxArrows = maxArrows;
 

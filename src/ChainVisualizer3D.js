@@ -239,6 +239,56 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
   const scrollSpeedRef = useRef(config.scrollSpeed);
   scrollSpeedRef.current = config.scrollSpeed;
 
+  // Reset scroll and positioning state when mode changes
+  // This prevents scroll offsets and timestamps from carrying over between modes
+  useEffect(() => {
+    if (modeRef.current !== mode) {
+      console.log(`🔄 Mode changed from ${modeRef.current} to ${mode}, resetting state`);
+      
+      // Reset scroll offsets
+      scrollOffsetRef.current = 0;
+      targetScrollOffsetRef.current = 0;
+      
+      // Reset timestamp tracking so positions are recalculated from new data
+      absoluteMinTimestampRef.current = null;
+      
+      // Reset animation started flag so blocks appear immediately after switch
+      isAnimationStartedRef.current = false;
+      
+      // Reset camera setup flag so camera repositions for new mode
+      setInitialCameraSetup(false);
+      
+      // Clear all instance data - blocks need to be re-added for new mode
+      Object.keys(instanceDataRef.current).forEach(type => {
+        instanceDataRef.current[type].clear();
+        instanceCountRef.current[type] = 0;
+        freeSlotsRef.current[type] = [];
+        if (instancedMeshesRef.current[type]) {
+          instancedMeshesRef.current[type].geometry.instanceCount = 0;
+        }
+      });
+      
+      // Clear block labels
+      blockLabelsRef.current.forEach((labelData) => {
+        if (sceneRef.current) {
+          sceneRef.current.remove(labelData.mesh);
+        }
+        if (labelData.mesh.geometry) labelData.mesh.geometry.dispose();
+        if (labelData.mesh.material.map) labelData.mesh.material.map.dispose();
+        labelData.mesh.material.dispose();
+      });
+      blockLabelsRef.current.clear();
+      
+      // Clear arrows
+      if (arrowManagerRef.current) {
+        arrowManagerRef.current.clear();
+      }
+      
+      // Update mode ref
+      modeRef.current = mode;
+    }
+  }, [mode]);
+
   // Helper function to add a block instance to the instanced mesh system
   // GPU OPTIMIZATION: Writes to instance attribute buffers instead of matrices
   // Position and size are uploaded once here, scroll is applied in vertex shader
