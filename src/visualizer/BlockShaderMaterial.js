@@ -112,20 +112,17 @@ const blockFragmentShader = /* glsl */`
     
     // Specular (Blinn-Phong)
     vec3 halfDir = normalize(uDirLightDirection + viewDir);
-    float shininess = mix(8.0, 128.0, 1.0 - uRoughness);
+    float shininess = mix(32.0, 256.0, 1.0 - uRoughness);
     float spec = pow(max(dot(normal, halfDir), 0.0), shininess);
-    vec3 specular = uDirLightColor * spec * uMetalness * uDirLightIntensity * 0.5;
+    vec3 specular = uDirLightColor * spec * (0.2 + uMetalness * 0.4) * uDirLightIntensity;
     
     // Emissive
     vec3 emissive = uEmissive * uEmissiveIntensity;
     
     // Final color
-    vec3 finalColor = ambient + diffuse + specular + emissive;
+    vec3 finalColor = ambient + diffuse*0.4 + specular*0.7 + emissive*0.7;
     
-    // Simple tone mapping
-    finalColor = finalColor / (finalColor + vec3(1.0));
-    
-    gl_FragColor = vec4(finalColor, 1.0);
+    gl_FragColor = vec4(clamp(finalColor, 0.0, 1.0), 1.0);
   }
 `;
 
