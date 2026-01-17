@@ -122,7 +122,68 @@ const blockFragmentShader = /* glsl */`
     // Final color
     vec3 finalColor = ambient + diffuse*0.4 + specular*0.7 + emissive*0.7;
     
+    // Desaturate slightly for a more pale/muted look
+    float luminance = dot(finalColor, vec3(0.299, 0.587, 0.114));
+    finalColor = mix(finalColor, vec3(luminance), 0.15); // 15% desaturation
+    
     gl_FragColor = vec4(clamp(finalColor, 0.0, 1.0), 1.0);
+  }
+`;
+
+// Depth vertex shader - for shadow map rendering
+// Must apply the SAME transforms as the main vertex shader so shadows match positions
+const blockDepthVertexShader = /* glsl */`
+  // Instance attributes (per-instance data)
+  attribute vec3 instanceOriginalPosition;
+  attribute float instanceSize;
+  attribute float instanceSpawnTime;
+  
+  // Uniforms (updated once per frame)
+  uniform float uScrollOffset;
+  uniform float uTime;
+  uniform float uSpawnDuration;
+  
+  // Smooth elastic ease-out for pop effect (same as main shader)
+  float popEase(float t) {
+    t = clamp(t, 0.0, 1.0);
+    if (t >= 0.99) return 1.0;
+    if (t <= 0.0) return 0.0;
+    float decay = exp(-5.0 * t);
+    float oscillation = cos(t * 12.0);
+    return 1.0 - decay * oscillation * (1.0 - t);
+  }
+  
+  void main() {
+    // Calculate spawn animation progress (same as main shader)
+    float timeSinceSpawn = uTime - instanceSpawnTime;
+    
+    float animatedScale = 1.0;
+    if (timeSinceSpawn < uSpawnDuration) {
+      float spawnProgress = clamp(timeSinceSpawn / uSpawnDuration, 0.0, 1.0);
+      animatedScale = popEase(spawnProgress);
+    }
+    
+    // Final size = target size * animation scale
+    float finalSize = instanceSize * animatedScale;
+    
+    // Scale the vertex by animated size
+    vec3 transformed = position * finalSize;
+    
+    // Apply instance position with scroll offset on X axis
+    transformed.x += instanceOriginalPosition.x - uScrollOffset;
+    transformed.y += instanceOriginalPosition.y;
+    transformed.z += instanceOriginalPosition.z;
+    
+    // Apply model-view-projection for depth
+    vec4 mvPosition = modelViewMatrix * vec4(transformed, 1.0);
+    gl_Position = projectionMatrix * mvPosition;
+  }
+`;
+
+// Depth fragment shader - simple depth output
+const blockDepthFragmentShader = /* glsl */`
+  void main() {
+    gl_FragColor = vec4(vec3(gl_FragCoord.z), 1.0);
   }
 `;
 
@@ -258,4 +319,32 @@ export function createInstancedBlockGeometry(baseGeometry, maxInstances) {
   instancedGeometry.instanceCount = 0;
   
   return instancedGeometry;
+}
+
+/**
+ * Creates a depth material for shadow casting.
+ * This material applies the same scroll and spawn transforms as the main material
+ * so shadows match the visible block positions.
+ * 
+ * @param {Object} options - Material options
+ * @returns {THREE.ShaderMaterial}
+ */
+export function createBlockDepthMaterial(options = {}) {
+  const {
+    spawnDuration = 0.4
+  } = options;
+
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      // Same uniforms as main material for consistent transforms
+      uScrollOffset: { value: 0.0 },
+      uTime: { value: 0.0 },
+      uSpawnDuration: { value: spawnDuration }
+    },
+    vertexShader: blockDepthVertexShader,
+    fragmentShader: blockDepthFragmentShader,
+    side: THREE.FrontSide,
+    depthTest: true,
+    depthWrite: true
+  });
 }

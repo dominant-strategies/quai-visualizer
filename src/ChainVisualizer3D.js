@@ -13,6 +13,7 @@ import {
 } from './visualizer';
 import {
   createBlockShaderMaterial,
+  createBlockDepthMaterial,
   createInstancedBlockGeometry,
   updateMaterialColor,
   updateTime
@@ -225,7 +226,7 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
   // 3D Configuration - continuous spacing layout
   const config = useMemo(() => ({
     spacing: mode === '2x2' ? 0.18 : 0.09,  // 2x wider spacing for 2x2 demo for better visibility
-    scrollSpeed: mode === '2x2' ? 0.8 : 0.5, // Slightly faster scroll for 2x2 to match wider spacing
+    scrollSpeed: mode === '2x2' ? 0.8 : 0.3, // Slower scroll for mainnet to keep blocks in view
     arrowLength: 30,
     colors: getThemeColors(currentTheme),
     sizes: {
@@ -990,10 +991,18 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
           emissiveIntensity: 0.0
         });
 
+        // Create depth material for shadow casting
+        // This applies the same scroll and spawn transforms so shadows match block positions
+        const depthMaterial = createBlockDepthMaterial();
+
         // Create mesh with instanced geometry and shader material
         const instancedMesh = new THREE.Mesh(instancedGeometry, material);
         instancedMesh.frustumCulled = false;
         instancedMesh.userData.blockType = type;
+        
+        // Enable shadow casting with custom depth material
+        instancedMesh.castShadow = true;
+        instancedMesh.customDepthMaterial = depthMaterial;
 
         instancedMeshesRef.current[type] = instancedMesh;
         instanceDataRef.current[type] = new Map();
@@ -1024,14 +1033,26 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
     document.body.appendChild(stats.dom);
 
     // Animation loop with smooth scrolling and GPU-optimized rendering
+    let lastFrameTime = performance.now();
+    const targetFPS = 60; // Base speed calibrated for 60 FPS
+    
     const animate = () => {
       stats.begin();
       requestAnimationFrame(animate);
 
+      // Calculate delta time for framerate-independent scrolling
+      const currentTime = performance.now();
+      const deltaTime = (currentTime - lastFrameTime) / (1000 / targetFPS); // Normalized to 60 FPS
+      lastFrameTime = currentTime;
+      
+      // Clamp deltaTime to prevent huge jumps after tab switch or lag spike
+      const clampedDelta = Math.min(deltaTime, 3.0);
+
       // Smooth scrolling animation with continuous base scroll
       // JITTER FIX: Always apply base scroll speed, then add catch-up interpolation on top
       // PERF: Use cached scrollSpeedRef instead of config object lookup
-      const scrollSpeed = scrollSpeedRef.current;
+      // FRAMERATE FIX: Multiply by deltaTime for consistent speed across all FPS
+      const scrollSpeed = scrollSpeedRef.current * clampedDelta;
       
       // Always increment target by scroll speed (continuous forward motion)
       targetScrollOffsetRef.current += scrollSpeed;
@@ -1042,7 +1063,7 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
       if (targetDiff > 0.1) {
         // Behind target: move towards it with smooth interpolation
         // Use a blend of base speed + catch-up speed for smooth motion
-        const catchUpSpeed = Math.min(targetDiff * 0.08, targetDiff); // Cap to prevent overshoot
+        const catchUpSpeed = Math.min(targetDiff * 0.08 * clampedDelta, targetDiff); // Cap to prevent overshoot
         scrollOffsetRef.current += scrollSpeed + catchUpSpeed;
       } else {
         // At target: just use base scroll speed
@@ -1075,6 +1096,12 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
         const mesh = instancedMeshesRef.current[blockTypesArray[i]];
         if (mesh && mesh.material && mesh.material.uniforms) {
           updateTime(mesh.material, animTime);
+          
+          // Also update depth material uniforms for shadow casting
+          if (mesh.customDepthMaterial && mesh.customDepthMaterial.uniforms) {
+            mesh.customDepthMaterial.uniforms.uScrollOffset.value = scrollOffset;
+            mesh.customDepthMaterial.uniforms.uTime.value = animTime;
+          }
         }
       }
 
