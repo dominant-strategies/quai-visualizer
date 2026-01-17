@@ -1,7 +1,6 @@
 import React, { useRef, useEffect, useState, useCallback, useMemo } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls';
-import Stats from 'three/examples/jsm/libs/stats.module';
 import { createTheme, themeConfigs } from './themes';
 import { DefaultMaxItems, QUAI_DESCRIPTION } from './constants';
 import { getThemeColors } from './themeColors';
@@ -1023,21 +1022,11 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
     const raycaster = new THREE.Raycaster();
     raycasterRef.current = raycaster;
 
-    // Initialize Stats FPS counter
-    const stats = new Stats();
-    stats.showPanel(0); // 0: fps, 1: ms, 2: mb
-    stats.dom.style.position = 'fixed';
-    stats.dom.style.top = '10px';
-    stats.dom.style.left = '10px';
-    stats.dom.style.zIndex = '9999';
-    document.body.appendChild(stats.dom);
-
     // Animation loop with smooth scrolling and GPU-optimized rendering
     let lastFrameTime = performance.now();
     const targetFPS = 60; // Base speed calibrated for 60 FPS
     
     const animate = () => {
-      stats.begin();
       requestAnimationFrame(animate);
 
       // Calculate delta time for framerate-independent scrolling
@@ -1130,11 +1119,6 @@ const ChainVisualizer = React.memo(({ blockchainData, mode = 'mainnet', hasUserI
       } catch (error) {
         console.error('🖥️ Render error:', error);
       }
-      
-      // PERF: Removed unused block counting code - was tracking count but never using it
-      // To re-enable debugging, use: console.log('Blocks:', ...Object.values(instanceCountRef.current))
-      
-      stats.end();
     };
     animate();
 
