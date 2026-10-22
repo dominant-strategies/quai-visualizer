@@ -37,6 +37,6 @@ npm run build
 ## Docker
 
 ```bash
-docker build -t quai-visualizer .
-docker run -p 4000:4000 quai-visualizer
+docker build --pull -t quainetwork/quai-visualizer:v0.0.16 .
+docker run --rm -p 4000:80 quainetwork/quai-visualizer:v0.0.16
 ```
