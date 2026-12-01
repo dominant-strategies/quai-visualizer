@@ -24,9 +24,9 @@ export async function createRenderer({ width, height, backgroundColor }) {
 
   // Configure renderer
   renderer.setSize(width, height);
-  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5)); // Capped for performance
   renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.type = THREE.BasicShadowMap;
   renderer.setClearColor(backgroundColor, 1.0);
 
   // Log context info
